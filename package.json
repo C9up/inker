@@ -1,6 +1,6 @@
 {
   "name": "@c9up/inker",
-  "version": "0.1.25",
+  "version": "0.1.26",
   "description": "Inker — server-side templating for the Ream framework. Hand-rolled lexer/parser/renderer with HTML-escape-by-default interpolation and .inker file convention.",
   "license": "MIT",
   "type": "module",
@@ -56,11 +56,11 @@
     "@c9up/flare": "^0.1.0"
   },
   "optionalDependencies": {
-    "@c9up/inker-linux-x64-gnu": "0.1.25",
-    "@c9up/inker-linux-arm64-gnu": "0.1.25",
-    "@c9up/inker-darwin-x64": "0.1.25",
-    "@c9up/inker-darwin-arm64": "0.1.25",
-    "@c9up/inker-win32-x64-msvc": "0.1.25"
+    "@c9up/inker-linux-x64-gnu": "0.1.26",
+    "@c9up/inker-linux-arm64-gnu": "0.1.26",
+    "@c9up/inker-darwin-x64": "0.1.26",
+    "@c9up/inker-darwin-arm64": "0.1.26",
+    "@c9up/inker-win32-x64-msvc": "0.1.26"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.8",

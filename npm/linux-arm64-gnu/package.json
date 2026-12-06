@@ -1,6 +1,6 @@
 {
   "name": "@c9up/inker-linux-arm64-gnu",
-  "version": "0.1.25",
+  "version": "0.1.26",
   "description": "The linux-arm64-gnu native engine of @c9up/inker, installed by it as an optional dependency.",
   "os": [
     "linux"
