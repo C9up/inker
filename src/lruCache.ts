@@ -17,7 +17,9 @@ export class LruCache<K, V> {
 
 	get(key: K): V | undefined {
 		const value = this.#entries.get(key);
-		if (value !== undefined) {
+		// Order only matters once entries can be evicted: far from full, a hit
+		// is a plain read.
+		if (value !== undefined && this.#entries.size * 2 > this.#capacity) {
 			this.#entries.delete(key);
 			this.#entries.set(key, value);
 		}

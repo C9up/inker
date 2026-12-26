@@ -8,6 +8,7 @@ import {
 	isInkerException,
 } from "./inkerError.js";
 import { LruCache } from "./lruCache.js";
+import { compilePlainExpr } from "./plainExpr.js";
 import { SafeString } from "./SafeString.js";
 import type { Stacks } from "./stacks.js";
 
@@ -171,7 +172,6 @@ export type InkerNodeJson =
 
 // ---- HTML escaping — the 8 characters inker escapes in `{{ }}` (Rust escape.rs) ----
 
-const ESCAPE_RE = /[&<>"'`\u2028\u2029]/g;
 const ESCAPE_MAP: Readonly<Record<string, string>> = {
 	"&": "&amp;",
 	"<": "&lt;",
@@ -182,9 +182,24 @@ const ESCAPE_MAP: Readonly<Record<string, string>> = {
 	"\u2028": "&#x2028;",
 	"\u2029": "&#x2029;",
 };
+const ESCAPES: ReadonlyMap<number, string> = new Map(
+	Object.entries(ESCAPE_MAP).map(([ch, entity]) => [ch.charCodeAt(0), entity]),
+);
+
+const NEEDS_ESCAPE_RE = /[&<>"'`\u2028\u2029]/;
 
 function escapeHtml(s: string): string {
-	return s.replace(ESCAPE_RE, (ch) => ESCAPE_MAP[ch] ?? ch);
+	const first = s.search(NEEDS_ESCAPE_RE);
+	if (first === -1) return s;
+	let html = "";
+	let from = 0;
+	for (let i = first; i < s.length; i++) {
+		const escaped = ESCAPES.get(s.charCodeAt(i));
+		if (escaped === undefined) continue;
+		html += s.slice(from, i) + escaped;
+		from = i + 1;
+	}
+	return html + s.slice(from);
 }
 
 // ---- Expression evaluation in V8 (helpers + scope in scope, Edge model) ----
@@ -374,6 +389,25 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
 	);
 }
 
+/** What `with($u){ with($g){ with($h){ with($s)` reads for a bare name. */
+function lookup(name: string, scope: object, helpers: object): unknown {
+	if (name in scope) return Reflect.get(scope, name);
+	if (name in helpers) return Reflect.get(helpers, name);
+	if (name in SANDBOX_SHADOW) return Reflect.get(SANDBOX_SHADOW, name);
+	return Reflect.get(globalThis, name);
+}
+
+/** The `with`-free form of an expression simple enough to have one. */
+function plainExprFunction(source: string): CompiledExpr | undefined {
+	const plain = compilePlainExpr(source);
+	if (plain === undefined) return undefined;
+	const { names, run } = plain;
+	const [first, second] = names;
+	if (first === undefined) return () => run();
+	if (second === undefined) return (s, h) => run(lookup(first, s, h));
+	return (s, h) => run(...names.map((name) => lookup(name, s, h)));
+}
+
 function buildExprFunction(
 	Ctor: FunctionConstructor,
 	source: string,
@@ -432,7 +466,7 @@ function compileExpr(source: string): CompiledExpr {
 		// `await` is a syntax error anywhere else — and then returns a promise
 		// the walker suspends on. `with` is legal in both (a `new Function` body
 		// is non-strict), so the scope chain is identical either way.
-		fn = compileExprFunction(source);
+		fn = plainExprFunction(source) ?? compileExprFunction(source);
 	} catch (cause) {
 		throw new InkerError(
 			`invalid expression \`${source}\`: ${errMessage(cause)}`,
@@ -949,6 +983,20 @@ function inNode(
 	});
 }
 
+/** Write an interpolated value: `null` and `undefined` render empty. */
+function writeValue(
+	value: unknown,
+	node: Extract<InkerNodeJson, { type: "Interpolation" }>,
+	out: string[],
+): void {
+	if (value instanceof SafeString) {
+		out.push(value.value);
+	} else if (value !== null && value !== undefined) {
+		const text = stringifyScalar(value, node.source);
+		out.push(node.escape ? escapeHtml(text) : text);
+	}
+}
+
 /** Render a list of sibling nodes, threading `@let` bindings forward. */
 function* renderNodes(
 	nodes: readonly InkerNodeJson[],
@@ -960,6 +1008,18 @@ function* renderNodes(
 	let scope = data;
 	for (const node of nodes) {
 		try {
+			// The two leaves most nodes are, without a generator each.
+			if (node.type === "Text") {
+				if ("line" in node) helpers.$lineNumber = node.line;
+				out.push(node.value);
+				continue;
+			}
+			if (node.type === "Interpolation") {
+				if ("line" in node) helpers.$lineNumber = node.line;
+				const value = evalExpr(node.source, scope, helpers, node);
+				writeValue(isThenable(value) ? yield value : value, node, out);
+				continue;
+			}
 			if (node.type === "Let") {
 				// `@let` short-circuits `renderNode`, so its own line has to be
 				// stamped here or the binding would evaluate under the previous
@@ -991,7 +1051,7 @@ function* renderNodes(
 }
 
 function* renderNode(
-	node: InkerNodeJson,
+	node: Exclude<InkerNodeJson, { type: "Text" | "Interpolation" }>,
 	scope: object,
 	helpers: Record<string, unknown>,
 	ctx: NodeRenderContext,
@@ -1003,22 +1063,6 @@ function* renderNode(
 	// data so a caller's own `$lineNumber` key still wins.
 	if ("line" in node) helpers.$lineNumber = node.line;
 	switch (node.type) {
-		case "Text":
-			out.push(node.value);
-			return;
-		case "Interpolation": {
-			const v = yield* evalStep(node.source, scope, helpers, node);
-			if (v instanceof SafeString) {
-				out.push(v.value);
-			} else if (v === null || v === undefined) {
-				// renders empty
-			} else if (node.escape) {
-				out.push(escapeHtml(stringifyScalar(v, node.source)));
-			} else {
-				out.push(stringifyScalar(v, node.source));
-			}
-			return;
-		}
 		case "If": {
 			const v = yield* evalStep(node.condition.source, scope, helpers, node);
 			if (v) {

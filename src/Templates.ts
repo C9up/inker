@@ -23,6 +23,7 @@ import {
 	type NapiNodeRef,
 	napiThrowToInker,
 } from "./loadNapi.js";
+import { LruCache } from "./lruCache.js";
 import {
 	clearCompiledExpressions,
 	collectSections,
@@ -892,6 +893,14 @@ function renderState(
 	return state;
 }
 
+/** Where a template name leads. */
+interface ResolvedFile {
+	readonly root: string;
+	readonly validated: string;
+	readonly absPath: string;
+	readonly memoryKey: string;
+}
+
 export class Templates {
 	readonly #root: string;
 	// Not readonly: `configure()` can swap it on a live engine (Edge parity).
@@ -901,6 +910,10 @@ export class Templates {
 	/** Components exposed as tags, refreshed before each render. `undefined`
 	 * until the first scan. */
 	#componentTags: Map<string, string> | undefined;
+	/** Names already validated and resolved. The result depends on the name and the
+	 * mounted disks alone, never on what the disk holds; `mount` and `unmount`
+	 * clear it. */
+	readonly #resolvedFiles = new LruCache<string, ResolvedFile>(1024);
 	/** Plugins registered through `use`, run lazily at the first render. */
 	// Each entry stores an already-bound CALL rather than the raw function: the
 	// plugin's option type is generic per registration, and a list of raw
@@ -1017,6 +1030,7 @@ export class Templates {
 			]);
 		}
 		this.#disks.set(diskName, root);
+		this.#resolvedFiles.clear();
 		// Bare names now resolve somewhere else; component tags follow the disk.
 		if (diskName === "default") {
 			this.#componentTags = undefined;
@@ -1032,6 +1046,7 @@ export class Templates {
 	 * two directories canonicalise to overlapping absolute paths.
 	 */
 	unmount(diskName: string): void {
+		this.#resolvedFiles.clear();
 		// Unmounting `default` hands bare names back to the constructor root.
 		if (this.#disks.delete(diskName) && diskName === "default") {
 			this.#componentTags = undefined;
@@ -1294,15 +1309,22 @@ export class Templates {
 	 * containment. `prefix` is prepended to the bare name AFTER the disk split
 	 * (used for `components/` so `disk::button` → `<disk>/components/button`).
 	 */
-	#resolveTemplateFile(
-		name: string,
-		prefix = "",
-	): { root: string; validated: string; absPath: string; memoryKey: string } {
+	#resolveTemplateFile(name: string, prefix = ""): ResolvedFile {
+		const key = typeof name === "string" ? `${prefix}\u0000${name}` : undefined;
+		const known = key === undefined ? undefined : this.#resolvedFiles.get(key);
+		if (known !== undefined) return known;
 		const { root, bare } = this.#splitDisk(name);
 		const validated = validateName(`${prefix}${bare}`);
 		const absPath = path.join(root, `${validated}${TEMPLATE_EXT}`);
 		assertContained(root, absPath);
-		return { root, validated, absPath, memoryKey: memoryKey(name, prefix) };
+		const file = {
+			root,
+			validated,
+			absPath,
+			memoryKey: memoryKey(name, prefix),
+		};
+		if (key !== undefined) this.#resolvedFiles.set(key, file);
+		return file;
 	}
 
 	/**
