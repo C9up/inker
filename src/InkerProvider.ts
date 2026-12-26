@@ -479,8 +479,8 @@ export function loadAssetManifest(
 		// ELOOP, etc.) indicates a real misconfiguration that would otherwise
 		// surface as a silent "every asset URL falls back to /_assets/foo"
 		// degradation in prod. Warn so the operator sees the misconfig.
-		const code =
-			err instanceof Error ? (Reflect.get(err, "code") as unknown) : undefined;
+		const code: unknown =
+			err instanceof Error ? Reflect.get(err, "code") : undefined;
 		if (typeof code === "string" && code !== "ENOENT") {
 			console.warn(
 				`[inker] Failed to read asset manifest at ${manifestPath}: ${code}. asset() helpers will fall back to '/_assets/<path>' until this is resolved.`,
