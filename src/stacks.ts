@@ -22,13 +22,14 @@ function sourceKey(name: string, sourceId: string): string {
 	return `${name}\u0000${sourceId}`;
 }
 
+/** Every render makes one, few use it: each store is created when first written. */
 export class Stacks {
 	/** Accumulated content per stack name, in push order. */
-	readonly #contents: Map<string, string[]> = new Map();
+	#contents: Map<string, string[]> | undefined;
 	/** Placeholder token per created stack name. */
-	readonly #placeholders: Map<string, string> = new Map();
+	#placeholders: Map<string, string> | undefined;
 	/** `name` + `sourceId` pairs already pushed, for the `once` variants. */
-	readonly #sources: Set<string> = new Set();
+	#sources: Set<string> | undefined;
 	/**
 	 * Per-instance random prefix. Placeholders are substituted by value in the
 	 * final HTML, so a guessable token would let a rendered data value forge one
@@ -38,6 +39,7 @@ export class Stacks {
 	#salt: string | undefined;
 
 	#bucket(name: string): string[] {
+		this.#contents ??= new Map();
 		let bucket = this.#contents.get(name);
 		if (bucket === undefined) {
 			bucket = [];
@@ -55,6 +57,7 @@ export class Stacks {
 	 * where Edge throws a plain `Error`.
 	 */
 	create(name: string, position?: InkerErrorPosition): string {
+		this.#placeholders ??= new Map();
 		if (this.#placeholders.has(name)) {
 			const message = `@stack('${name}') is declared twice — a stack can only be output once per render`;
 			if (position === undefined) {
@@ -85,12 +88,13 @@ export class Stacks {
 	 * RENDERING a `@pushOnceTo` body it would only discard.
 	 */
 	hasSource(name: string, sourceId: string): boolean {
-		return this.#sources.has(sourceKey(name, sourceId));
+		return this.#sources?.has(sourceKey(name, sourceId)) === true;
 	}
 
 	/** Append content once per source; later pushes from the same site are dropped. */
 	pushOnceTo(name: string, sourceId: string, contents: string): this {
 		const key = sourceKey(name, sourceId);
+		this.#sources ??= new Set();
 		if (this.#sources.has(key)) return this;
 		this.#sources.add(key);
 		return this.pushTo(name, contents);
@@ -99,6 +103,7 @@ export class Stacks {
 	/** Prepend content once per source. */
 	pushOnceToTop(name: string, sourceId: string, contents: string): this {
 		const key = sourceKey(name, sourceId);
+		this.#sources ??= new Set();
 		if (this.#sources.has(key)) return this;
 		this.#sources.add(key);
 		return this.pushToTop(name, contents);
@@ -106,10 +111,11 @@ export class Stacks {
 
 	/** Replace every placeholder in `contents` with its stack's content. */
 	fillPlaceholders(contents: string): string {
+		if (this.#placeholders === undefined) return contents;
 		let out = contents;
 		for (const [name, token] of this.#placeholders) {
 			// One line per pushed source, as Edge joins them.
-			out = out.split(token).join((this.#contents.get(name) ?? []).join("\n"));
+			out = out.split(token).join((this.#contents?.get(name) ?? []).join("\n"));
 		}
 		return out;
 	}

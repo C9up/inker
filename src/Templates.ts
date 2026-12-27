@@ -755,16 +755,6 @@ function assertResolvedInsideRoot(resolvedPath: string, root: string): void {
 	}
 }
 
-/** One template the composition needs before it can continue. */
-interface LoadRequest {
-	readonly absPath: string;
-	/** The template's name, which a parse error is labelled with. */
-	readonly name: string;
-	readonly root: string;
-	/** `disk::name` key of an in-memory template that would answer the load. */
-	readonly memoryKey: string;
-}
-
 /**
  * A walk over the composition that ASKS for each template it needs instead of
  * loading it. Two drivers serve those requests — one with promise I/O, one with
@@ -774,7 +764,7 @@ interface LoadRequest {
 // The composition only ever asks for loads, but it is delegated to from the
 // render stream, so it must accept that stream's answer type; `askedForAst`
 // narrows at each site.
-type ComposeStep<T> = Generator<LoadRequest, T, ParsedTemplate | string>;
+type ComposeStep<T> = Generator<ResolvedFile, T, ParsedTemplate | string>;
 
 /** One sub-render the composition needs: a node list plus its scope. */
 interface RenderRequest {
@@ -788,7 +778,7 @@ interface RenderRequest {
  * to render. `render` and `renderSync` differ only in how they answer them.
  */
 type RenderSteps = Generator<
-	LoadRequest | RenderRequest,
+	ResolvedFile | RenderRequest,
 	string,
 	// A generator carries ONE `next` type, and this stream alternates two: a
 	// load is answered with an AST, a sub-render with HTML. The union is
@@ -831,16 +821,6 @@ function memoryKey(name: string, prefix = ""): string {
 	return `${disk}::${validateName(`${prefix}${bare}`)}`;
 }
 
-/** Shorthand so a request reads like the call it replaced. */
-function loadRequest(
-	absPath: string,
-	name: string,
-	root: string,
-	memoryKey: string,
-): LoadRequest {
-	return { absPath, name, root, memoryKey };
-}
-
 /** A callable global doubles as a helper, so the parser accepts `{{ name(x) }}`
  * as a call rather than an unknown-helper error. `typeof` narrows to `Function`,
  * which carries no signature — this guard is what states the contract. */
@@ -880,6 +860,19 @@ export const RENDER_SCOPE: unique symbol = Symbol("inker.renderScope");
 /** Runs one render and hands its result back unchanged. */
 export type RenderScope = <T>(render: () => T) => T;
 
+/** A parsed file's cache key: the disk's root matters as much as the path. */
+function parsedKey(root: string, absPath: string): string {
+	return `${root}\u0000${absPath}`;
+}
+
+/** What a template that names no other file loads. */
+const NO_CLOSURE: PreloadClosure = {
+	partialAsts: new Map(),
+	componentAsts: new Map(),
+	missingPartials: new Map(),
+	missingComponents: new Map(),
+};
+
 const NO_SHARED_STATE: Readonly<Record<string, unknown>> = Object.freeze({});
 
 /**
@@ -900,12 +893,16 @@ function renderState(
 	return state;
 }
 
-/** Where a template name leads. */
+/** Where a template name leads. Yielded as is, it asks for that template. */
 interface ResolvedFile {
 	readonly root: string;
+	/** The validated name, which a parse error is labelled with. */
 	readonly validated: string;
 	readonly absPath: string;
+	/** `disk::name` key of an in-memory template that would answer the load. */
 	readonly memoryKey: string;
+	/** Its key in the cache of parsed files. */
+	readonly cacheKey: string;
 }
 
 export class Templates {
@@ -948,7 +945,13 @@ export class Templates {
 	// separate from `#helpers` (constructor-supplied, frozen name set).
 	readonly #globalFns: Map<string, HelperFn> = new Map();
 	/** The last result of `#renderHelpers`; dropped when a global changes. */
-	#mergedHelpers: ReadonlyMap<string, HelperFn> | undefined;
+	#mergedHelpers:
+		| {
+				/** The constructor helpers it was made from. */
+				readonly live: readonly (readonly [string, HelperFn | undefined])[];
+				readonly merged: ReadonlyMap<string, HelperFn>;
+		  }
+		| undefined;
 	// Source/output transforms (Edge `edge.processor.process`). INKER DEVIATION
 	// (named): Edge also exposes a `compiled` stage that rewrites the JavaScript
 	// its compiler emits. Inker has no such stage — templates parse to an AST in
@@ -1331,6 +1334,7 @@ export class Templates {
 			validated,
 			absPath,
 			memoryKey: memoryKey(name, prefix),
+			cacheKey: parsedKey(root, absPath),
 		};
 		if (key !== undefined) this.#resolvedFiles.set(key, file);
 		return file;
@@ -1372,7 +1376,7 @@ export class Templates {
 				next = step.next(typeof html === "string" ? html : await html);
 				continue;
 			}
-			const known = this.#parsedOnce(req.absPath, req.root, req.memoryKey);
+			const known = this.#parsedOnce(req);
 			if (known !== undefined) {
 				next = step.next(known);
 				continue;
@@ -1383,7 +1387,7 @@ export class Templates {
 			try {
 				ast = await this.#loadAst(
 					req.absPath,
-					req.name,
+					req.validated,
 					req.root,
 					req.memoryKey,
 				);
@@ -1426,7 +1430,12 @@ export class Templates {
 			}
 			let ast: ParsedTemplate;
 			try {
-				ast = this.#loadAstSync(req.absPath, req.name, req.root, req.memoryKey);
+				ast = this.#loadAstSync(
+					req.absPath,
+					req.validated,
+					req.root,
+					req.memoryKey,
+				);
 			} catch (e) {
 				next = step.throw(e);
 				continue;
@@ -1445,8 +1454,8 @@ export class Templates {
 		// Plugins run before anything is resolved — one may register a global or
 		// a tag this very render depends on.
 		this.#executePlugins();
-		const { root, validated, absPath, memoryKey } =
-			this.#resolveTemplateFile(name);
+		const file = this.#resolveTemplateFile(name);
+		const { validated, absPath } = file;
 
 		// Registered globals and the renderer's shared values sit UNDER the
 		// caller's data. The data itself is never inspected: it is plain JS the
@@ -1454,9 +1463,7 @@ export class Templates {
 		const sharedState = this.#sharedState(shared);
 		const state = renderState(sharedState, data);
 
-		const entryAst = askedForAst(
-			yield loadRequest(absPath, validated, root, memoryKey),
-		);
+		const entryAst = askedForAst(yield file);
 		const composed = yield* this.#compose(
 			entryAst,
 			validated,
@@ -1786,24 +1793,19 @@ export class Templates {
 	 */
 	#renderHelpers(): ReadonlyMap<string, HelperFn> {
 		const known = this.#mergedHelpers;
-		if (known !== undefined && this.#sameHelpers(known)) return known;
+		if (known?.live.every(([name, fn]) => this.#helpers.get(name) === fn)) {
+			return known.merged;
+		}
+		const live: (readonly [string, HelperFn | undefined])[] = [];
 		const merged = new Map<string, HelperFn>();
 		for (const name of this.#helperNames) {
 			const fn = this.#helpers.get(name);
+			live.push([name, fn]);
 			if (fn !== undefined) merged.set(name, fn);
 		}
 		for (const [name, fn] of this.#globalFns) merged.set(name, fn);
-		this.#mergedHelpers = merged;
+		this.#mergedHelpers = { live, merged };
 		return merged;
-	}
-
-	/** Whether every constructor helper is still the one `merged` holds. */
-	#sameHelpers(merged: ReadonlyMap<string, HelperFn>): boolean {
-		for (const name of this.#helperNames) {
-			const fn = this.#globalFns.get(name) ?? this.#helpers.get(name);
-			if (merged.get(name) !== fn) return false;
-		}
-		return true;
 	}
 
 	/**
@@ -2078,15 +2080,10 @@ export class Templates {
 	}
 
 	/** The parsed file when it is never to be read again: nothing to await. */
-	#parsedOnce(
-		absPath: string,
-		root: string,
-		memoryKey: string,
-	): ParsedTemplate | undefined {
-		if (this.#cacheMode !== "never" || this.#inMemory.has(memoryKey)) {
-			return undefined;
-		}
-		return this.#cache.get(`${root}\u0000${absPath}`)?.ast;
+	#parsedOnce(file: ResolvedFile): ParsedTemplate | undefined {
+		return this.#cacheMode === "never" && !this.#inMemory.has(file.memoryKey)
+			? this.#cache.get(file.cacheKey)?.ast
+			: undefined;
 	}
 
 	/** Load a template's AST, its parse error named after the template. */
@@ -2123,7 +2120,7 @@ export class Templates {
 			return this.#parse(source);
 		}
 
-		const cacheKey = `${root}\u0000${absPath}`;
+		const cacheKey = parsedKey(root, absPath);
 		const inflight = this.#inflight.get(cacheKey);
 		if (inflight !== undefined) return inflight;
 
@@ -2146,7 +2143,7 @@ export class Templates {
 		// silently restoring a stale AST after operator invalidation.
 		const loadGeneration = this.#cacheGeneration;
 		// Same compound (root, absPath) key as #loadAst — see the note there.
-		const cacheKey = `${root}\u0000${absPath}`;
+		const cacheKey = parsedKey(root, absPath);
 		const cached = this.#cache.get(cacheKey);
 
 		if (this.#cacheMode === "never" && cached !== undefined) {
@@ -2256,7 +2253,7 @@ export class Templates {
 	 */
 	#loadAstUncachedSync(absPath: string, root: string): ParsedTemplate {
 		const loadGeneration = this.#cacheGeneration;
-		const cacheKey = `${root}\u0000${absPath}`;
+		const cacheKey = parsedKey(root, absPath);
 		const cached = this.#cache.get(cacheKey);
 
 		if (this.#cacheMode === "never" && cached !== undefined) {
@@ -2328,6 +2325,16 @@ export class Templates {
 		entryAbsPath: string,
 		includeStack: Set<string>,
 	): ComposeStep<ComposedTemplate> {
+		const info = entryAst.info;
+		if (
+			!info.hasLayout &&
+			info.slots.length === 0 &&
+			info.partials.length === 0 &&
+			info.components.length === 0
+		) {
+			// Nothing to load, and none of these maps is written to afterwards.
+			return { bodyAst: entryAst, ...NO_CLOSURE };
+		}
 		const closure: PreloadClosure = {
 			partialAsts: new Map(),
 			componentAsts: new Map(),
@@ -2386,12 +2393,8 @@ export class Templates {
 		}
 		const layoutLine = entryInfo.layoutLine ?? undefined;
 		const layoutColumn = entryInfo.layoutColumn ?? undefined;
-		const {
-			root: layoutRoot,
-			validated: layoutValidated,
-			absPath: layoutAbsPath,
-			memoryKey: layoutMemoryKey,
-		} = this.#resolveTemplateFile(layoutName);
+		const layoutFile = this.#resolveTemplateFile(layoutName);
+		const { validated: layoutValidated, absPath: layoutAbsPath } = layoutFile;
 
 		if (includeStack.has(layoutAbsPath)) {
 			throw new InkerError(
@@ -2404,14 +2407,7 @@ export class Templates {
 		includeStack.add(layoutAbsPath);
 		let layoutAst: ParsedTemplate;
 		try {
-			layoutAst = askedForAst(
-				yield loadRequest(
-					layoutAbsPath,
-					layoutValidated,
-					layoutRoot,
-					layoutMemoryKey,
-				),
-			);
+			layoutAst = askedForAst(yield layoutFile);
 		} catch (e) {
 			includeStack.delete(layoutAbsPath);
 			throw e;
@@ -2492,23 +2488,12 @@ export class Templates {
 			) {
 				continue;
 			}
-			const {
-				root: partialRoot,
-				validated: partialValidated,
-				absPath: partialAbsPath,
-				memoryKey: partialMemoryKey,
-			} = this.#resolveTemplateFile(node.name);
+			const partialFile = this.#resolveTemplateFile(node.name);
+			const { validated: partialValidated } = partialFile;
 
 			let partialAst: ParsedTemplate;
 			try {
-				partialAst = askedForAst(
-					yield loadRequest(
-						partialAbsPath,
-						partialValidated,
-						partialRoot,
-						partialMemoryKey,
-					),
-				);
+				partialAst = askedForAst(yield partialFile);
 			} catch (e) {
 				if (!isTemplateNotFound(e)) throw e;
 				closure.missingPartials.set(partialKey, e);
@@ -2567,23 +2552,12 @@ export class Templates {
 			// Split the optional `disk::` prefix off FIRST, then prepend the
 			// `components/` directory to the bare name so `disk::button` resolves
 			// to `<disk>/components/button.inker`, not `<default>/components/disk::button`.
-			const {
-				root: componentRoot,
-				validated: componentValidated,
-				absPath: componentAbsPath,
-				memoryKey: componentMemoryKey,
-			} = this.#resolveTemplateFile(node.name, "components/");
+			const componentFile = this.#resolveTemplateFile(node.name, "components/");
+			const { validated: componentValidated } = componentFile;
 
 			let componentAst: ParsedTemplate;
 			try {
-				componentAst = askedForAst(
-					yield loadRequest(
-						componentAbsPath,
-						componentValidated,
-						componentRoot,
-						componentMemoryKey,
-					),
-				);
+				componentAst = askedForAst(yield componentFile);
 			} catch (e) {
 				if (!isTemplateNotFound(e)) throw e;
 				closure.missingComponents.set(componentKey, e);
