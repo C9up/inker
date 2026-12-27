@@ -1,5 +1,10 @@
 import type { Exception } from "@c9up/flare";
 import { hasAwaitOperator } from "./awaitToken.js";
+import {
+	type CompiledNodes,
+	type CompileRuntime,
+	compileNodes,
+} from "./compileNodes.js";
 import { classNames, htmlAttrs, INKER_GLOBALS } from "./globals.js";
 import {
 	InkerError,
@@ -189,17 +194,21 @@ const ESCAPES: ReadonlyMap<number, string> = new Map(
 const NEEDS_ESCAPE_RE = /[&<>"'`\u2028\u2029]/;
 
 function escapeHtml(s: string): string {
-	const first = s.search(NEEDS_ESCAPE_RE);
+	// The search is the faster scan on a long text, the loop on a short one.
+	const first = s.length > 32 ? s.search(NEEDS_ESCAPE_RE) : 0;
 	if (first === -1) return s;
 	let html = "";
 	let from = 0;
 	for (let i = first; i < s.length; i++) {
-		const escaped = ESCAPES.get(s.charCodeAt(i));
+		const code = s.charCodeAt(i);
+		// Every other character to escape lies in between.
+		if (code < 34 || (code > 62 && code !== 96 && code < 0x2028)) continue;
+		const escaped = ESCAPES.get(code);
 		if (escaped === undefined) continue;
 		html += s.slice(from, i) + escaped;
 		from = i + 1;
 	}
-	return html + s.slice(from);
+	return from === 0 ? s : html + s.slice(from);
 }
 
 // ---- Expression evaluation in V8 (helpers + scope in scope, Edge model) ----
@@ -392,6 +401,10 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
 /** What `with($u){ with($g){ with($h){ with($s)` reads for a bare name. */
 function lookup(name: string, scope: object, helpers: object): unknown {
 	if (name in scope) return Reflect.get(scope, name);
+	return lookupOutside(name, helpers);
+}
+
+function lookupOutside(name: string, helpers: object): unknown {
 	if (name in helpers) return Reflect.get(helpers, name);
 	if (name in SANDBOX_SHADOW) return Reflect.get(SANDBOX_SHADOW, name);
 	return Reflect.get(globalThis, name);
@@ -506,30 +519,40 @@ function evalExpr(
 	try {
 		return compileExpr(source)(scope, helpers);
 	} catch (cause) {
-		if (isInkerException(cause)) throw cause;
-		if (isStackOverflow(cause)) throw depthError(cause);
-		const msg = errMessage(cause);
-		const callee = unknownCallee(msg, scope, helpers);
-		if (callee !== undefined) {
-			throw new InkerError(
-				`'${callee}' is not a helper, a global or a function in the render data${suggestHelper(callee, helpers)}`,
-				"E_INKER_UNKNOWN_IDENTIFIER",
-				{ line: pos?.line ?? 0, col: pos?.column ?? 0, filename: "" },
-				{ cause },
-			);
-		}
-		// Navigating into null/undefined maps to the same typed code the retired
-		// Rust path resolver produced.
-		const code = /is not defined|cannot read propert/i.test(msg)
-			? "E_INKER_UNKNOWN_IDENTIFIER"
-			: "E_INKER_INVALID_EXPRESSION";
-		throw new InkerError(
-			msg,
-			code,
+		throw evaluationError(cause, scope, helpers, pos);
+	}
+}
+
+/** The template error for what an expression threw. */
+function evaluationError(
+	cause: unknown,
+	scope: object,
+	helpers: object,
+	pos?: { readonly line?: number; readonly column?: number },
+): unknown {
+	if (isInkerException(cause)) return cause;
+	if (isStackOverflow(cause)) return depthError(cause);
+	const msg = errMessage(cause);
+	const callee = unknownCallee(msg, scope, helpers);
+	if (callee !== undefined) {
+		return new InkerError(
+			`'${callee}' is not a helper, a global or a function in the render data${suggestHelper(callee, helpers)}`,
+			"E_INKER_UNKNOWN_IDENTIFIER",
 			{ line: pos?.line ?? 0, col: pos?.column ?? 0, filename: "" },
 			{ cause },
 		);
 	}
+	// Navigating into null/undefined maps to the same typed code the retired
+	// Rust path resolver produced.
+	const code = /is not defined|cannot read propert/i.test(msg)
+		? "E_INKER_UNKNOWN_IDENTIFIER"
+		: "E_INKER_INVALID_EXPRESSION";
+	return new InkerError(
+		msg,
+		code,
+		{ line: pos?.line ?? 0, col: pos?.column ?? 0, filename: "" },
+		{ cause },
+	);
 }
 
 /**
@@ -552,7 +575,8 @@ function unknownCallee(
 function suggestHelper(name: string, helpers: object): string {
 	let best: string | undefined;
 	let bestDistance = Math.max(2, Math.floor(name.length / 3)) + 1;
-	for (const candidate of Object.keys(helpers)) {
+	// `in`: the registered helpers and the built-ins are on its prototype.
+	for (const candidate in helpers) {
 		const distance = editDistance(name, candidate);
 		if (distance < bestDistance) {
 			best = candidate;
@@ -983,22 +1007,133 @@ function inNode(
 	});
 }
 
-/** Write an interpolated value: `null` and `undefined` render empty. */
-function writeValue(
+/** The HTML of an interpolated value: `null` and `undefined` render empty. */
+function valueHtml(
 	value: unknown,
 	node: Extract<InkerNodeJson, { type: "Interpolation" }>,
-	out: string[],
-): void {
-	if (value instanceof SafeString) {
-		out.push(value.value);
-	} else if (value !== null && value !== undefined) {
-		const text = stringifyScalar(value, node.source);
-		out.push(node.escape ? escapeHtml(text) : text);
-	}
+): string {
+	if (value instanceof SafeString) return value.value;
+	if (value === null || value === undefined) return "";
+	const text = stringifyScalar(value, node.source);
+	return node.escape ? escapeHtml(text) : text;
 }
 
-/** Render a list of sibling nodes, threading `@let` bindings forward. */
-function* renderNodes(
+// ---- Compiled node lists ----
+
+/** Renders of a node list by the walker before it is compiled. A list used
+ * once (`renderString` parses anew each time) never pays for the compilation. */
+export const compilation = { after: 1 };
+
+/** Per node list: renders so far, then its compiled form (`null`: not
+ * compilable). Goes away with the parsed template. */
+const compiledLists = new WeakMap<
+	readonly InkerNodeJson[],
+	number | CompiledNodes | null
+>();
+
+function wrongNode(node: InkerNodeJson): InkerError {
+	return new InkerError(
+		`node type '${node.type}' reached the wrong renderer`,
+		"E_INKER_INVALID_EXPRESSION",
+		{ line: 0, col: 0, filename: "" },
+	);
+}
+
+const RUNTIME: CompileRuntime = {
+	escape: escapeHtml,
+	text: (value, node) => {
+		if (node.type !== "Interpolation") throw wrongNode(node);
+		return valueHtml(value, node);
+	},
+	isThenable,
+	outer: lookupOutside,
+	evaluate: (source, scope, helpers) => compileExpr(source)(scope, helpers),
+	child: childScope,
+	destructure: (node, scope, helpers) => {
+		if (node.type !== "Let") throw wrongNode(node);
+		return evalLetDestructure(
+			node.name,
+			node.source,
+			node.names ?? [],
+			scope,
+			helpers,
+			node,
+		);
+	},
+	entries: (iterable, node) => {
+		if (node.type !== "Each") throw wrongNode(node);
+		return Array.isArray(iterable)
+			? snapshot(iterable)
+			: iterableEntries(iterable, node);
+	},
+	walk: (node, scope, helpers, ctx, out) => {
+		if (
+			node.type === "Text" ||
+			node.type === "Interpolation" ||
+			node.type === "Let"
+		) {
+			throw wrongNode(node);
+		}
+		return renderNode(node, scope, helpers, ctx, out);
+	},
+	fail: (cause, evaluating, node, scope, locals, helpers, ctx) => {
+		if (!evaluating) return inNode(cause, node, ctx);
+		const visible = childScope(
+			scope,
+			Object.fromEntries(locals.map((name) => [name, undefined])),
+		);
+		return inNode(
+			evaluationError(
+				unprefixed(cause),
+				visible,
+				helpers,
+				"line" in node ? node : undefined,
+			),
+			node,
+			ctx,
+		);
+	},
+};
+
+/** Compiled code calls a helper as `$$h.name(…)`: say `name(…)`, as written. */
+function unprefixed(cause: unknown): unknown {
+	if (cause instanceof Error && cause.message.includes("$$h.")) {
+		cause.message = cause.message.replaceAll("$$h.", "");
+	}
+	return cause;
+}
+
+/** Render a list of sibling nodes, compiled once it has been used before. */
+function renderNodes(
+	nodes: readonly InkerNodeJson[],
+	data: object,
+	helpers: Record<string, unknown>,
+	ctx: NodeRenderContext,
+	out: string[],
+): RenderStep {
+	const known = compiledLists.get(nodes) ?? 0;
+	const compiled = typeof known === "number" ? promote(nodes, known) : known;
+	return compiled === null
+		? walkNodes(nodes, data, helpers, ctx, out)
+		: compiled(data, helpers, ctx, out);
+}
+
+/** Count one more render of a list, and compile it when it is due. */
+function promote(
+	nodes: readonly InkerNodeJson[],
+	renders: number,
+): CompiledNodes | null {
+	if (renders < compilation.after) {
+		compiledLists.set(nodes, renders + 1);
+		return null;
+	}
+	const compiled = compileNodes(nodes, RUNTIME) ?? null;
+	compiledLists.set(nodes, compiled);
+	return compiled;
+}
+
+/** Walk a list of sibling nodes, threading `@let` bindings forward. */
+function* walkNodes(
 	nodes: readonly InkerNodeJson[],
 	data: object,
 	helpers: Record<string, unknown>,
@@ -1017,7 +1152,7 @@ function* renderNodes(
 			if (node.type === "Interpolation") {
 				if ("line" in node) helpers.$lineNumber = node.line;
 				const value = evalExpr(node.source, scope, helpers, node);
-				writeValue(isThenable(value) ? yield value : value, node, out);
+				out.push(valueHtml(isThenable(value) ? yield value : value, node));
 				continue;
 			}
 			if (node.type === "Let") {
@@ -1387,37 +1522,7 @@ function* renderEach(
 	// value happens to be an array must not be mistaken for a pair).
 	const arrayOfPairs = Array.isArray(iterable);
 
-	// [value, key/index] pairs in iteration order.
-	const entries: Array<readonly [unknown, unknown]> = [];
-	if (Array.isArray(iterable)) {
-		for (let i = 0; i < iterable.length; i++) entries.push([iterable[i], i]);
-	} else if (iterable instanceof Map) {
-		for (const [k, val] of iterable) entries.push([val, k]);
-	} else if (iterable instanceof Set) {
-		let i = 0;
-		for (const val of iterable) entries.push([val, i++]);
-	} else if (typeof iterable === "string") {
-		// Per code point, as `for…of` reads a string (Edge `each`).
-		let i = 0;
-		for (const ch of iterable) entries.push([ch, i++]);
-	} else if (isRecord(iterable)) {
-		// Every own entry, `constructor` and `__proto__` included: they are
-		// ordinary data keys here, and bindings are defined on a fresh frame
-		// (`childScope`), never assigned through a prototype.
-		for (const [k, val] of Object.entries(iterable)) entries.push([val, k]);
-	} else {
-		// A null/undefined iterable is the common "maybe-absent value" mistake —
-		// point at the `@if()` guard (parity with the Rust hint).
-		const hint =
-			iterable === null || iterable === undefined
-				? " — wrap the loop in `@if()` to guard a possibly-absent value"
-				: "";
-		throw new InkerError(
-			`@each iterable \`${node.iterable_source}\` is not an array, a string or an object${hint}`,
-			"E_INKER_INVALID_ITERABLE",
-			{ line: 0, col: 0, filename: "" },
-		);
-	}
+	const entries = iterableEntries(iterable, node);
 
 	if (entries.length === 0) {
 		if (node.else_nodes)
@@ -1451,6 +1556,51 @@ function* renderEach(
 			out,
 		);
 	}
+}
+
+function snapshot(values: readonly unknown[]): readonly unknown[] {
+	const copy: unknown[] = [];
+	for (let i = 0; i < values.length; i++) copy.push(values[i]);
+	return copy;
+}
+
+/** `[value, key or index]` pairs in iteration order. */
+function iterableEntries(
+	iterable: unknown,
+	node: Extract<InkerNodeJson, { type: "Each" }>,
+): Array<readonly [unknown, unknown]> {
+	const entries: Array<readonly [unknown, unknown]> = [];
+	if (Array.isArray(iterable)) {
+		for (let i = 0; i < iterable.length; i++) entries.push([iterable[i], i]);
+	} else if (iterable instanceof Map) {
+		for (const [k, val] of iterable) entries.push([val, k]);
+	} else if (iterable instanceof Set) {
+		let i = 0;
+		for (const val of iterable) entries.push([val, i++]);
+	} else if (typeof iterable === "string") {
+		// Per code point, as `for…of` reads a string (Edge `each`).
+		let i = 0;
+		for (const ch of iterable) entries.push([ch, i++]);
+	} else if (isRecord(iterable)) {
+		// Every own entry, `constructor` and `__proto__` included: they are
+		// ordinary data keys here, and bindings are defined on a fresh frame
+		// (`childScope`), never assigned through a prototype.
+		for (const [k, val] of Object.entries(iterable)) entries.push([val, k]);
+	} else {
+		// A null/undefined iterable is the common "maybe-absent value" mistake —
+		// point at the `@if()` guard (parity with the Rust hint).
+		const hint =
+			iterable === null || iterable === undefined
+				? " — wrap the loop in `@if()` to guard a possibly-absent value"
+				: "";
+		throw new InkerError(
+			`@each iterable \`${node.iterable_source}\` is not an array, a string or an object${hint}`,
+			"E_INKER_INVALID_ITERABLE",
+			{ line: 0, col: 0, filename: "" },
+		);
+	}
+
+	return entries;
 }
 
 // ---- Edge $props API (62-4): chainable prop manipulation inside a component ----
@@ -1802,7 +1952,25 @@ function* renderComponent(
 	yield* renderNodes(template, componentScope, helpers, subCtx, out);
 }
 
-/** Build the helper layer and start a walk over `nodes`. */
+/** What every render with the same helpers shares. */
+const helperBases = new WeakMap<HelperMap, object>();
+
+/** Inker's built-in globals, overlaid with the registered helpers. */
+function helperBase(helpers: HelperMap): object {
+	let base = helperBases.get(helpers);
+	if (base === undefined) {
+		// Not frozen: a helper may write to its `this`, the layer of one render,
+		// and a read-only property underneath would refuse that.
+		base = { ...INKER_GLOBALS, ...Object.fromEntries(helpers) };
+		helperBases.set(helpers, base);
+	}
+	return base;
+}
+
+/**
+ * Build the helper layer and start a walk over `nodes`. `helpers` must not
+ * change afterwards: pass another map when a helper does.
+ */
 function startWalk(
 	nodes: readonly InkerNodeJson[],
 	data: Record<string, unknown>,
@@ -1810,9 +1978,7 @@ function startWalk(
 	ctx: NodeRenderContext,
 	out: string[],
 ): RenderStep {
-	// Inker's built-in globals are always in scope; registered helpers overlay them.
-	const helperObj: Record<string, unknown> = { ...INKER_GLOBALS };
-	for (const [name, fn] of helpers) helperObj[name] = fn;
+	const helperObj: Record<string, unknown> = Object.create(helperBase(helpers));
 	// `$filename` sits in the helper layer, UNDER the render data, so a template
 	// can read the name it is being rendered as without shadowing a caller's
 	// own `$filename` key (Adonis scopes it the same way, as a function local).
@@ -1842,13 +2008,16 @@ export function renderNodeTree(
 	);
 }
 
-/** Render a node list, awaiting any expression that needs it. */
-export async function renderNodeTreeAsync(
+/**
+ * Render a node list, awaiting any expression that needs it. The string comes
+ * back directly when nothing had to be awaited.
+ */
+export function renderNodeTreeAsync(
 	nodes: readonly InkerNodeJson[],
 	data: Record<string, unknown>,
 	helpers: HelperMap,
 	ctx: NodeRenderContext = {},
-): Promise<string> {
+): string | Promise<string> {
 	const out: string[] = [];
 	return drive(startWalk(nodes, data, helpers, ctx, out), out);
 }

@@ -855,7 +855,14 @@ function isHelperFn(value: unknown): value is HelperFn {
  * Partials and components are not trimmed — they render inside a page.
  */
 function trimTopBottomNewLines(value: string): string {
-	return value.replace(/^\r?\n/, "").replace(/\r?\n$/, "");
+	let start = 0;
+	let end = value.length;
+	if (value.startsWith("\n")) start = 1;
+	else if (value.startsWith("\r\n")) start = 2;
+	if (end > start && value.endsWith("\n")) {
+		end -= end - 1 > start && value.charCodeAt(end - 2) === 13 ? 2 : 1;
+	}
+	return value.slice(start, end);
 }
 
 /** Module-private key of the renderer entry points on {@link Templates}. */
@@ -940,6 +947,8 @@ export class Templates {
 	// component (whose scope is its props) can call them like any helper. Kept
 	// separate from `#helpers` (constructor-supplied, frozen name set).
 	readonly #globalFns: Map<string, HelperFn> = new Map();
+	/** The last result of `#renderHelpers`; dropped when a global changes. */
+	#mergedHelpers: ReadonlyMap<string, HelperFn> | undefined;
 	// Source/output transforms (Edge `edge.processor.process`). INKER DEVIATION
 	// (named): Edge also exposes a `compiled` stage that rewrites the JavaScript
 	// its compiler emits. Inker has no such stage — templates parse to an AST in
@@ -1354,14 +1363,18 @@ export class Templates {
 		while (!next.done) {
 			const req = next.value;
 			if ("nodes" in req) {
-				next = step.next(
-					await renderNodeTreeAsync(
-						req.nodes,
-						req.state,
-						this.#renderHelpers(),
-						req.ctx,
-					),
+				const html = renderNodeTreeAsync(
+					req.nodes,
+					req.state,
+					this.#renderHelpers(),
+					req.ctx,
 				);
+				next = step.next(typeof html === "string" ? html : await html);
+				continue;
+			}
+			const known = this.#parsedOnce(req.absPath, req.root, req.memoryKey);
+			if (known !== undefined) {
+				next = step.next(known);
 				continue;
 			}
 			// A failed load is handed back to the composition, which decides
@@ -1749,9 +1762,11 @@ export class Templates {
 		}
 		this.#globals.set(name, value);
 		if (isHelperFn(value)) {
+			this.#mergedHelpers = undefined;
 			this.#globalFns.set(name, value);
 		} else {
 			// Overwriting a callable global with a plain value withdraws the helper.
+			this.#mergedHelpers = undefined;
 			this.#globalFns.delete(name);
 		}
 	}
@@ -1770,13 +1785,25 @@ export class Templates {
 	 * swapped (D4).
 	 */
 	#renderHelpers(): ReadonlyMap<string, HelperFn> {
+		const known = this.#mergedHelpers;
+		if (known !== undefined && this.#sameHelpers(known)) return known;
 		const merged = new Map<string, HelperFn>();
 		for (const name of this.#helperNames) {
 			const fn = this.#helpers.get(name);
 			if (fn !== undefined) merged.set(name, fn);
 		}
 		for (const [name, fn] of this.#globalFns) merged.set(name, fn);
+		this.#mergedHelpers = merged;
 		return merged;
+	}
+
+	/** Whether every constructor helper is still the one `merged` holds. */
+	#sameHelpers(merged: ReadonlyMap<string, HelperFn>): boolean {
+		for (const name of this.#helperNames) {
+			const fn = this.#globalFns.get(name) ?? this.#helpers.get(name);
+			if (merged.get(name) !== fn) return false;
+		}
+		return true;
 	}
 
 	/**
@@ -2048,6 +2075,18 @@ export class Templates {
 		// awaited it (and may write its stale AST to the cache); the
 		// #cacheGeneration counter discards that write — see #loadAstUncached.
 		this.#inflight.clear();
+	}
+
+	/** The parsed file when it is never to be read again: nothing to await. */
+	#parsedOnce(
+		absPath: string,
+		root: string,
+		memoryKey: string,
+	): ParsedTemplate | undefined {
+		if (this.#cacheMode !== "never" || this.#inMemory.has(memoryKey)) {
+			return undefined;
+		}
+		return this.#cache.get(`${root}\u0000${absPath}`)?.ast;
 	}
 
 	/** Load a template's AST, its parse error named after the template. */

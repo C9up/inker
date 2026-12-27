@@ -15,6 +15,27 @@ const win32PackagingSkips =
 
 export default defineConfig({
 	test: {
+		// Every test runs twice: node lists walked on their first render, as an
+		// application does it, then compiled from the first render on. A test
+		// renders most templates once, and would never reach the compiled form.
+		projects: [
+			{ extends: true, test: { name: "walked" } },
+			{
+				extends: true,
+				test: {
+					name: "compiled",
+					include: ["tests/unit/**/*.test.ts"],
+					setupFiles: ["tests/setup/compiled.ts"],
+					exclude: [
+						"**/node_modules/**",
+						// Both look at the walker itself: its expression cache, and the
+						// comparison of the two forms.
+						"tests/unit/expression-cache.test.ts",
+						"tests/unit/compiled-equivalence.test.ts",
+					],
+				},
+			},
+		],
 		environment: "node",
 		include: ["tests/**/*.test.ts"],
 			// `src/vendor/**` is generated from scripts/vendor/ and identical in every

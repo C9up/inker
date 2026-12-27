@@ -33,8 +33,9 @@ export class Stacks {
 	 * Per-instance random prefix. Placeholders are substituted by value in the
 	 * final HTML, so a guessable token would let a rendered data value forge one
 	 * and capture a stack's contents. A UUID per render makes that unforgeable.
+	 * Drawn at the first `create`: most renders declare no stack.
 	 */
-	readonly #salt: string = randomUUID();
+	#salt: string | undefined;
 
 	#bucket(name: string): string[] {
 		let bucket = this.#contents.get(name);
@@ -61,6 +62,7 @@ export class Stacks {
 			}
 			throw new InkerError(message, "E_INKER_INVALID_EXPRESSION", position);
 		}
+		this.#salt ??= randomUUID();
 		const token = `<!--inker-stack:${this.#salt}:${name}-->`;
 		this.#placeholders.set(name, token);
 		return token;
